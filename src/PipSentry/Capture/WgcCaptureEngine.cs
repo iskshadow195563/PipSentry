@@ -21,7 +21,10 @@ public interface ICaptureEngine : IDisposable
     event Action<int, int>? SourceSizeChanged;
 
     void Start(WindowInfo source, PixelRect? region, int fps);
+    void Start(WindowInfo source, RegionSelection selection, int fps) =>
+        Start(source, selection.Resolve(source.Width, source.Height), fps);
     void SetRegion(PixelRect? region);
+    void SetSelection(RegionSelection selection) => SetRegion(selection.Region);
     void SetFps(int fps);
     void SetPaused(bool paused);
     void SetCaptureCursor(bool enabled);
@@ -41,10 +44,10 @@ public sealed class WgcCaptureEngine : ICaptureEngine
     private int _stagingWidth;
     private int _stagingHeight;
     private SizeInt32 _poolSize;
-    private PixelRect? _region;
-    private int _fps = 30;
+    private RegionSelection _selection;
+    private volatile int _fps = 30;
     private long _lastFrameTick;
-    private bool _paused;
+    private volatile bool _paused;
     private bool _captureCursor;
     private int _outputWidth;
     private int _outputHeight;
@@ -59,9 +62,10 @@ public sealed class WgcCaptureEngine : ICaptureEngine
 
     public SizeInt32 SourceSize { get; private set; }
 
-    public void Start(WindowInfo source, PixelRect? region, int fps)
+    public void Start(WindowInfo source, PixelRect? region, int fps) => Start(source, new RegionSelection(region), fps);
+
+    public void Start(WindowInfo source, RegionSelection selection, int fps)
     {
-        _region = region;
         _fps = Math.Clamp(fps, 1, 240);
 
         _d3d = WgcInterop.CreateD3DDevice();
@@ -71,14 +75,14 @@ public sealed class WgcCaptureEngine : ICaptureEngine
             ? WgcInterop.CreateItemForMonitor(source.Monitor)
             : WgcInterop.CreateItemForWindow(source.Handle);
 
-        SourceSize = _item.Size;
-        _poolSize = _item.Size;
+        SourceSize = _poolSize = _item.Size;
+        _selection = selection.WithSourceSizeIfMissing(_poolSize.Width, _poolSize.Height);
 
         _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(
             _device,
             Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized,
             3,
-            _item.Size);
+            _poolSize);
         _pool.FrameArrived += OnFrameArrived;
 
         _item.Closed += OnItemClosed;
@@ -94,16 +98,17 @@ public sealed class WgcCaptureEngine : ICaptureEngine
 
         SetCaptureCursor(_captureCursor);
 
+        SourceSizeChanged?.Invoke(SourceSize.Width, SourceSize.Height);
         _session.StartCapture();
     }
 
-    public void SetRegion(PixelRect? region)
+    public void SetRegion(PixelRect? region) => SetSelection(new RegionSelection(region));
+
+    public void SetSelection(RegionSelection selection)
     {
         lock (_gate)
         {
-            _region = region;
-            _staging?.Dispose();
-            _staging = null;
+            _selection = selection.WithSourceSizeIfMissing(_poolSize.Width, _poolSize.Height);
         }
     }
 
@@ -114,8 +119,11 @@ public sealed class WgcCaptureEngine : ICaptureEngine
     /// <summary>Caps the frame handed to the UI; 0 means native size.</summary>
     public void SetOutputSize(int width, int height)
     {
-        _outputWidth = width;
-        _outputHeight = height;
+        lock (_gate)
+        {
+            _outputWidth = width;
+            _outputHeight = height;
+        }
     }
 
     public void SetCaptureCursor(bool enabled)
@@ -135,21 +143,32 @@ public sealed class WgcCaptureEngine : ICaptureEngine
 
     private void OnFrameArrived(Direct3D11CaptureFramePool sender, object args)
     {
-        if (_disposed) return;
-
-        using var frame = sender.TryGetNextFrame();
-        if (frame is null) return;
-
-        var now = Stopwatch.GetTimestamp();
-        var minimumGap = Stopwatch.Frequency / Math.Max(1, _fps);
-        if (now - _lastFrameTick < minimumGap) return;
-        _lastFrameTick = now;
-
-        if (_paused) return;
-
         try
         {
-            PublishFrame(frame);
+            lock (_gate)
+            {
+                if (_disposed) return;
+                SizeInt32 content;
+                using (var frame = sender.TryGetNextFrame())
+                {
+                    if (frame is null) return;
+                    content = frame.ContentSize;
+                    if (content.Width <= 0 || content.Height <= 0) return;
+                    if (content.Width == _poolSize.Width && content.Height == _poolSize.Height)
+                    {
+                        var now = Stopwatch.GetTimestamp();
+                        if (_paused || now - _lastFrameTick < Stopwatch.Frequency / _fps) return;
+                        _lastFrameTick = now;
+                        PublishFrame(frame);
+                        return;
+                    }
+                }
+
+                // Release the old-size surface before rebuilding the pool. The next frame is complete.
+                sender.Recreate(_device, Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, content);
+                SourceSize = _poolSize = content;
+                SourceSizeChanged?.Invoke(content.Width, content.Height);
+            }
         }
         catch (Exception ex)
         {
@@ -167,71 +186,46 @@ public sealed class WgcCaptureEngine : ICaptureEngine
         var frameHeight = (int)description.Height;
         if (frameWidth <= 0 || frameHeight <= 0) return;
 
-        var region = _region is { IsEmpty: false } r ? r.Clamp(frameWidth, frameHeight) : new PixelRect(0, 0, frameWidth, frameHeight);
+        var region = _selection.Resolve(frameWidth, frameHeight) ?? new PixelRect(0, 0, frameWidth, frameHeight);
 
-        lock (_gate)
+        var (outWidth, outHeight) = CaptureMath.FitOutput(region.Width, region.Height, _outputWidth, _outputHeight);
+        if (outWidth != region.Width || outHeight != region.Height)
         {
-            if (_disposed) return;
-
-            var (outWidth, outHeight) = CaptureMath.FitOutput(region.Width, region.Height, _outputWidth, _outputHeight);
-            if (outWidth != region.Width || outHeight != region.Height)
+            _scaler ??= new GpuScaler(_d3d);
+            if (_scaler.Draw(texture, region, outWidth, outHeight))
             {
-                _scaler ??= new GpuScaler(_d3d);
-                if (_scaler.Draw(texture, region, outWidth, outHeight))
-                {
-                    var scaledStride = outWidth * 4;
-                    var scaledBuffer = _buffers.Rent(scaledStride * outHeight);
-                    _scaler.CopyTo(scaledBuffer, outWidth, outHeight);
-                    FrameReady?.Invoke(RentFrame(scaledBuffer, outWidth, outHeight));
-                    return;
-                }
+                var scaledStride = outWidth * 4;
+                var scaledBuffer = _buffers.Rent(scaledStride * outHeight);
+                _scaler.CopyTo(scaledBuffer, outWidth, outHeight);
+                FrameReady?.Invoke(RentFrame(scaledBuffer, outWidth, outHeight));
+                return;
             }
-
-            EnsureStaging(region.Width, region.Height);
-            var context = _d3d.ImmediateContext;
-            var sourceRegion = new ResourceRegion(region.X, region.Y, 0, region.Right, region.Bottom, 1);
-            context.CopySubresourceRegion(texture, 0, sourceRegion, _staging, 0, 0, 0, 0);
-
-            var mapped = context.MapSubresource(_staging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
-            outWidth = region.Width;
-            outHeight = region.Height;
-            byte[] buffer;
-            try
-            {
-                var stride = region.Width * 4;
-                buffer = _buffers.Rent(stride * region.Height);
-                for (var y = 0; y < region.Height; y++)
-                {
-                    Marshal.Copy(mapped.DataPointer + (y * mapped.RowPitch), buffer, y * stride, stride);
-                }
-            }
-            finally
-            {
-                context.UnmapSubresource(_staging, 0);
-            }
-
-            FrameReady?.Invoke(RentFrame(buffer, outWidth, outHeight));
         }
 
-        var content = frame.ContentSize;
-        if (content.Width > 0 && content.Height > 0 && (content.Width != _poolSize.Width || content.Height != _poolSize.Height))
-        {
-            _poolSize = content;
-            SourceSize = content;
-            try
-            {
-                _pool?.Recreate(
-                    _device,
-                    Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                    3,
-                    content);
-            }
-            catch
-            {
-            }
+        EnsureStaging(region.Width, region.Height);
+        var context = _d3d.ImmediateContext;
+        var sourceRegion = new ResourceRegion(region.X, region.Y, 0, region.Right, region.Bottom, 1);
+        context.CopySubresourceRegion(texture, 0, sourceRegion, _staging, 0, 0, 0, 0);
 
-            SourceSizeChanged?.Invoke(content.Width, content.Height);
+        var mapped = context.MapSubresource(_staging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
+        outWidth = region.Width;
+        outHeight = region.Height;
+        byte[] buffer;
+        try
+        {
+            var stride = region.Width * 4;
+            buffer = _buffers.Rent(stride * region.Height);
+            for (var y = 0; y < region.Height; y++)
+            {
+                Marshal.Copy(mapped.DataPointer + (y * mapped.RowPitch), buffer, y * stride, stride);
+            }
         }
+        finally
+        {
+            context.UnmapSubresource(_staging, 0);
+        }
+
+        FrameReady?.Invoke(RentFrame(buffer, outWidth, outHeight));
     }
 
     private void EnsureStaging(int width, int height)

@@ -20,14 +20,29 @@ public enum CaptureState
 public sealed class CaptureController : IDisposable
 {
     private readonly Dispatcher _dispatcher;
-    private ICaptureEngine? _engine;
+    private readonly Func<ICaptureEngine> _createPrimary;
+    private readonly Func<ICaptureEngine> _createFallback;
+    private volatile ICaptureEngine? _engine;
     private volatile bool _disposed;
     private int _pendingFrames;
-    private bool _fallbackAttempted;
+    private RegionSelection _selection;
+    private int _fps;
+    private int _outputWidth;
+    private int _outputHeight;
+    private bool _captureCursor;
+    private volatile bool _paused;
     private int _blankStreak;
     private bool _blankReported;
 
-    public CaptureController(Dispatcher dispatcher) => _dispatcher = dispatcher;
+    public CaptureController(Dispatcher dispatcher)
+        : this(dispatcher, () => new WgcCaptureEngine(), () => new GdiCaptureEngine()) { }
+
+    internal CaptureController(Dispatcher dispatcher, Func<ICaptureEngine> createPrimary, Func<ICaptureEngine> createFallback)
+    {
+        _dispatcher = dispatcher;
+        _createPrimary = createPrimary;
+        _createFallback = createFallback;
+    }
 
     public event Action<CapturedFrame>? FrameReady;
     public event Action<CaptureState, string?>? StateChanged;
@@ -42,43 +57,64 @@ public sealed class CaptureController : IDisposable
     public int SourceWidth { get; private set; }
     public int SourceHeight { get; private set; }
 
-    public void Start(WindowInfo source, PixelRect? region, int fps)
+    public void Start(WindowInfo source, PixelRect? region, int fps) => Start(source, new RegionSelection(region), fps);
+
+    public void Start(WindowInfo source, RegionSelection selection, int fps, bool paused = false)
     {
         Stop();
         Source = source;
-        _fallbackAttempted = false;
+        _selection = selection;
+        _fps = fps;
+        _paused = paused;
         _blankStreak = 0;
         _blankReported = false;
 
-        var wgc = new WgcCaptureEngine();
         try
         {
-            Attach(wgc, source, region, fps);
-            CompatibilityMode = false;
+            Attach(_createPrimary(), source, compatibility: false);
         }
         catch (Exception)
         {
-            wgc.Dispose();
-            AttachFallback(source, region, fps);
+            Attach(_createFallback(), source, compatibility: true);
         }
 
-        SetState(CaptureState.Running, CompatibilityMode ? L.Get("CompatLabel") : null);
+        SetState(_paused ? CaptureState.Paused : CaptureState.Running, CompatibilityMode ? L.Get("CompatLabel") : null);
     }
 
-    private void AttachFallback(WindowInfo source, PixelRect? region, int fps)
+    private void Attach(ICaptureEngine engine, WindowInfo source, bool compatibility)
     {
-        CompatibilityMode = true;
-        Attach(new GdiCaptureEngine(), source, region, Math.Min(fps, 30));
-    }
-
-    private void Attach(ICaptureEngine engine, WindowInfo source, PixelRect? region, int fps)
-    {
+        CompatibilityMode = compatibility;
         _engine = engine;
-        engine.FrameReady += OnEngineFrame;
-        engine.Failed += OnEngineFailed;
-        engine.SourceClosed += OnSourceClosed;
-        engine.SourceSizeChanged += OnSourceSizeChanged;
-        engine.Start(source, region, fps);
+        engine.FrameReady += frame => OnEngineFrame(engine, frame);
+        engine.Failed += error => _dispatcher.BeginInvoke(new Action(() => OnEngineFailed(engine, error)));
+        engine.SourceClosed += () => _dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_engine == engine) SetState(CaptureState.SourceClosed, L.Get("SourceClosed"));
+        }));
+        engine.SourceSizeChanged += (w, h) =>
+        {
+            if (_dispatcher.CheckAccess()) OnSourceSizeChanged(engine, w, h);
+            else _dispatcher.BeginInvoke(new Action(() => OnSourceSizeChanged(engine, w, h)));
+        };
+        try
+        {
+            engine.SetOutputSize(_outputWidth, _outputHeight);
+            engine.SetCaptureCursor(_captureCursor);
+            engine.SetPaused(_paused);
+            engine.Start(source, _selection, compatibility ? Math.Min(_fps, 30) : _fps);
+        }
+        catch
+        {
+            Detach();
+            throw;
+        }
+    }
+
+    private void Detach()
+    {
+        var previous = _engine;
+        _engine = null;
+        previous?.Dispose();
     }
 
     /// <summary>Samples a small grid; the frame counts as blank when almost every sample is near black.</summary>
@@ -107,16 +143,18 @@ public sealed class CaptureController : IDisposable
         return samples > 0 && dark >= samples * 9 / 10;
     }
 
-    private void OnSourceSizeChanged(int width, int height)
+    private void OnSourceSizeChanged(ICaptureEngine engine, int width, int height)
     {
+        if (_engine != engine || width <= 0 || height <= 0) return;
         SourceWidth = width;
         SourceHeight = height;
-        _dispatcher.BeginInvoke(() => SourceSizeChanged?.Invoke(width, height));
+        _selection = _selection.WithSourceSizeIfMissing(width, height);
+        SourceSizeChanged?.Invoke(width, height);
     }
 
-    private void OnEngineFrame(CapturedFrame frame)
+    private void OnEngineFrame(ICaptureEngine engine, CapturedFrame frame)
     {
-        if (_disposed)
+        if (_disposed || _paused || _engine != engine)
         {
             frame.Release();
             return;
@@ -135,7 +173,7 @@ public sealed class CaptureController : IDisposable
             _dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
             {
                 Interlocked.Decrement(ref _pendingFrames);
-                if (_disposed) { frame.Release(); return; }
+                if (_disposed || _paused || _engine != engine) { frame.Release(); return; }
                 Interlocked.Increment(ref DeliveredFrames);
                 try
                 {
@@ -167,74 +205,72 @@ public sealed class CaptureController : IDisposable
         }
     }
 
-    private void OnEngineFailed(Exception exception)
+    private void OnEngineFailed(ICaptureEngine engine, Exception exception)
     {
-        if (_disposed) return;
-
-        if (!_fallbackAttempted && !CompatibilityMode && Source is not null)
+        if (_disposed || _engine != engine || Source is null) return;
+        if (!CompatibilityMode)
         {
-            _fallbackAttempted = true;
-            _dispatcher.BeginInvoke(new Action(() =>
+            try
             {
-                try
-                {
-                    var source = Source;
-                    var previous = _engine;
-                    if (source is null) return;
-                    previous?.Dispose();
-                    AttachFallback(source, null, 30);
-                    SetState(CaptureState.Running, L.Get("MsgCompatFallback"));
-                }
-                catch (Exception ex)
-                {
-                    SetState(CaptureState.Error, ex.Message);
-                }
-            }));
+                Detach();
+                Attach(_createFallback(), Source, compatibility: true);
+                SetState(_paused ? CaptureState.Paused : CaptureState.Running, L.Get("MsgCompatFallback"));
+            }
+            catch (Exception ex)
+            {
+                SetState(CaptureState.Error, ex.Message);
+            }
             return;
         }
-
-        _dispatcher.BeginInvoke(new Action(() => SetState(CaptureState.Error, exception.Message)));
-    }
-
-    private void OnSourceClosed()
-    {
-        if (_disposed) return;
-        _dispatcher.BeginInvoke(new Action(() => SetState(CaptureState.SourceClosed, L.Get("SourceClosed"))));
+        SetState(CaptureState.Error, exception.Message);
     }
 
     public void Pause()
     {
+        _paused = true;
         _engine?.SetPaused(true);
         if (State == CaptureState.Running) SetState(CaptureState.Paused, null);
     }
 
     public void Resume()
     {
+        _paused = false;
         _engine?.SetPaused(false);
         if (State == CaptureState.Paused) SetState(CaptureState.Running, null);
     }
 
-    public void SetRegion(PixelRect? region) => _engine?.SetRegion(region);
+    public void SetRegion(PixelRect? region) => SetSelection(new RegionSelection(region));
 
-    public void SetFps(int fps) => _engine?.SetFps(fps);
+    public void SetSelection(RegionSelection selection)
+    {
+        _selection = selection.WithSourceSizeIfMissing(SourceWidth, SourceHeight);
+        _engine?.SetSelection(_selection);
+    }
 
-    public void SetCaptureCursor(bool enabled) => _engine?.SetCaptureCursor(enabled);
+    public void SetFps(int fps)
+    {
+        _fps = fps;
+        _engine?.SetFps(CompatibilityMode ? Math.Min(fps, 30) : fps);
+    }
 
-    public void SetOutputSize(int width, int height) => _engine?.SetOutputSize(width, height);
+    public void SetCaptureCursor(bool enabled)
+    {
+        _captureCursor = enabled;
+        _engine?.SetCaptureCursor(enabled);
+    }
+
+    public void SetOutputSize(int width, int height)
+    {
+        _outputWidth = width;
+        _outputHeight = height;
+        _engine?.SetOutputSize(width, height);
+    }
 
     public void Stop()
     {
-        var engine = _engine;
-        _engine = null;
-        if (engine is not null)
-        {
-            engine.FrameReady -= OnEngineFrame;
-            engine.Failed -= OnEngineFailed;
-            engine.SourceClosed -= OnSourceClosed;
-            engine.SourceSizeChanged -= OnSourceSizeChanged;
-            engine.Dispose();
-        }
-
+        Detach();
+        SourceWidth = SourceHeight = 0;
+        Source = null;
         SetState(CaptureState.Idle, null);
     }
 
@@ -257,12 +293,19 @@ public static class SnapshotService
     /// <summary>Grabs one frame from the source, preferring Windows.Graphics.Capture.</summary>
     public static async Task<BitmapSource?> GrabAsync(WindowInfo source, int timeoutMs = 2600)
     {
-        var completion = new TaskCompletionSource<CapturedFrame?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completion = new TaskCompletionSource<BitmapSource>(TaskCreationOptions.RunContinuationsAsynchronously);
         var engine = new WgcCaptureEngine();
+        int claimed = 0;
 
         void OnFrame(CapturedFrame frame)
         {
-            completion.TrySetResult(frame);
+            try
+            {
+                if (Interlocked.Exchange(ref claimed, 1) == 0)
+                    completion.TrySetResult(FrameBitmap.Create(frame));
+            }
+            catch (Exception ex) { completion.TrySetException(ex); }
+            finally { frame.Release(); }
         }
 
         engine.FrameReady += OnFrame;
@@ -270,17 +313,7 @@ public static class SnapshotService
         {
             engine.Start(source, null, 60);
             var finished = await Task.WhenAny(completion.Task, Task.Delay(timeoutMs)).ConfigureAwait(false);
-            if (finished == completion.Task && completion.Task.Result is { } frame)
-            {
-                try
-                {
-                    return FrameBitmap.Create(frame);
-                }
-                finally
-                {
-                    frame.Release();
-                }
-            }
+            if (finished == completion.Task) return await completion.Task.ConfigureAwait(false);
         }
         catch
         {
@@ -319,49 +352,12 @@ public static class GdiSnapshot
     {
         try
         {
-            var width = source.Width;
-            var height = source.Height;
-            var screenDc = Native.GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero) return null;
-
-            var memoryDc = Native.CreateCompatibleDC(screenDc);
-            var bitmap = Native.CreateCompatibleBitmap(screenDc, width, height);
-            var previous = Native.SelectObject(memoryDc, bitmap);
-            try
-            {
-                if (!Native.PrintWindow(source.Handle, memoryDc, Native.PW_RENDERFULLCONTENT))
-                {
-                    return null;
-                }
-
-                var info = new Native.BITMAPINFO
-                {
-                    bmiHeader = new Native.BITMAPINFOHEADER
-                    {
-                        biSize = (uint)System.Runtime.InteropServices.Marshal.SizeOf<Native.BITMAPINFOHEADER>(),
-                        biWidth = width,
-                        biHeight = -height,
-                        biPlanes = 1,
-                        biBitCount = 32,
-                        biCompression = Native.BI_RGB,
-                    },
-                };
-
-                var buffer = new byte[width * height * 4];
-                if (Native.GetDIBits(memoryDc, bitmap, 0, (uint)height, buffer, ref info, Native.DIB_RGB_COLORS) == 0)
-                    return null;
-
-                var image = BitmapSource.Create(width, height, 96, 96, System.Windows.Media.PixelFormats.Bgra32, null, buffer, width * 4);
-                image.Freeze();
-                return image;
-            }
-            finally
-            {
-                Native.SelectObject(memoryDc, previous);
-                Native.DeleteObject(bitmap);
-                Native.DeleteDC(memoryDc);
-                Native.ReleaseDC(IntPtr.Zero, screenDc);
-            }
+            using var reader = new GdiFrameReader();
+            var bounds = GdiFrameReader.GetBounds(source, out var window);
+            var frame = reader.Read(source, bounds, window, default, 0, 0);
+            if (frame is null) return null;
+            try { return FrameBitmap.Create(frame); }
+            finally { frame.Release(); }
         }
         catch
         {

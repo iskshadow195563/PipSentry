@@ -62,6 +62,16 @@ public sealed class AppSettings
         ? new PixelRect(RegionX, RegionY, RegionWidth, RegionHeight)
         : null;
 
+    [JsonIgnore]
+    public RegionSelection Selection => new(Region, RegionSourceWidth, RegionSourceHeight);
+
+    public void SetSelection(RegionSelection selection)
+    {
+        SetRegion(selection.Region);
+        RegionSourceWidth = UseRegion ? selection.SourceWidth : 0;
+        RegionSourceHeight = UseRegion ? selection.SourceHeight : 0;
+    }
+
     public void SetRegion(PixelRect? region)
     {
         if (region is { IsEmpty: false } value)
@@ -82,6 +92,10 @@ public sealed class AppSettings
 
 public sealed class MonitorProfile
 {
+    [JsonIgnore]
+    public RegionSelection Selection => new(UseRegion && RegionWidth > 0 && RegionHeight > 0
+        ? new PixelRect(RegionX, RegionY, RegionWidth, RegionHeight) : null, RegionSourceWidth, RegionSourceHeight);
+
     public string Name { get; set; } = string.Empty;
     public string SourceKey { get; set; } = string.Empty;
     public string SourceTitle { get; set; } = string.Empty;

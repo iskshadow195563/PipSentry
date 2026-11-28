@@ -4,6 +4,17 @@ All notable changes to PipSentry are documented in this file.
 
 The format is based on Keep a Changelog, and the project uses Semantic Versioning. Releases are listed newest first.
 
+## 1.7.1 - 2026-11-28
+
+Fixed
+- Switching to GDI during a capture preserves the crop, frame-rate limit, output size and pause state.
+- The capture pool follows source-window resizing during GPU downscaling. The preview and overlay map the saved crop to the actual capture frame, including windows with title bars.
+- Selecting a preset switches the active overlay. A hidden settings window no longer starts a second preview when switching presets.
+- Toolbar, shortcut and context-menu screenshots save the displayed frame, including while paused. Multiple shots in the same second get separate PNG files.
+
+Changed
+- GDI compatibility capture reuses its drawing surfaces and crops and scales before copying pixels into managed memory.
+
 ## 1.7.0 - 2026-11-28
 
 Added

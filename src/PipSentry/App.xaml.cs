@@ -323,7 +323,7 @@ public partial class App : Application
         }
     }
 
-    public static void StartMonitoring(WindowInfo source)
+    private static void ConfigureSource(WindowInfo source)
     {
         Settings.LastSourceKey = source.Key;
         Settings.LastSourceTitle = source.Title;
@@ -333,7 +333,19 @@ public partial class App : Application
         {
             KeepAliveService.DisableWindowedGameOptimizations(source.ExecutablePath);
         }
+    }
 
+    public static void ApplyMonitoringPreset(WindowInfo source)
+    {
+        if (Monitor is null) return;
+        ConfigureSource(source);
+        Monitor.Apply(source, Settings, preserveWindow: true);
+        KeepAlive.Update(Settings.PreventSleep, Settings.NudgeTarget, source.Handle);
+    }
+
+    public static void StartMonitoring(WindowInfo source)
+    {
+        ConfigureSource(source);
         if (Monitor is null)
         {
             Monitor = new MonitorWindow();

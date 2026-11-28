@@ -45,7 +45,7 @@ public partial class RegionSelectorWindow : Window
     private Native.RECT TargetRect =>
         _source.IsDisplay
             ? ScreenGeometry.GetMonitorBounds(_source.Monitor)
-            : ScreenGeometry.GetClientScreenRect(_source.Handle);
+            : ScreenGeometry.GetCaptureBounds(_source.Handle, out _);
 
     private void OnSourceInitialized(object? sender, EventArgs e)
     {

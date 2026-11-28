@@ -187,6 +187,9 @@ internal static class Native
     public static extern IntPtr GetDC(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetWindowDC(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
 
     [DllImport("user32.dll")]
@@ -200,6 +203,9 @@ internal static class Native
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out RECT value, int size);
 
     [DllImport("dwmapi.dll")]
     public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
@@ -221,6 +227,23 @@ internal static class Native
 
     [DllImport("gdi32.dll")]
     public static extern bool BitBlt(IntPtr destDc, int x, int y, int width, int height, IntPtr srcDc, int srcX, int srcY, int rop);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool StretchBlt(IntPtr dest, int x, int y, int width, int height,
+        IntPtr source, int srcX, int srcY, int srcWidth, int srcHeight, int rop);
+
+    [DllImport("gdi32.dll")]
+    public static extern int SetStretchBltMode(IntPtr dc, int mode);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool SetBrushOrgEx(IntPtr dc, int x, int y, IntPtr previous);
+
+    [DllImport("gdi32.dll")]
+    public static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFO info, uint usage,
+        out IntPtr bits, IntPtr section, uint offset);
+
+    [DllImport("gdi32.dll")]
+    public static extern bool GdiFlush();
 
     [DllImport("gdi32.dll")]
     public static extern int GetDIBits(IntPtr hdc, IntPtr bitmap, uint start, uint lines, byte[] bits, ref BITMAPINFO info, uint usage);

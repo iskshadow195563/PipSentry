@@ -22,7 +22,7 @@ public partial class ShellWindow : Window
     private WriteableBitmap? _previewBitmap;
     private List<WindowInfo> _allSources = new();
     private WindowInfo? _selected;
-    private PixelRect? _pendingRegion;
+    private RegionSelection _selection;
     private bool _suppressUiEvents;
     private bool _applyingProfile;
     private int _profileCursor = -1;
@@ -71,6 +71,11 @@ public partial class ShellWindow : Window
 
     private void OnShellVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
+        if (IsVisible)
+        {
+            if (IsLoaded) StartPreview();
+        }
+        else
         {
             _preview.Stop();
             AppLog.Write("preview stop: shell hidden");
@@ -131,14 +136,13 @@ public partial class ShellWindow : Window
         OpacitySlider.Value = Math.Clamp(settings.MonitorOpacity, 0.25, 1);
         OpacityText.Text = $"{OpacitySlider.Value * 100:0}%";
 
-        if (settings.UseRegion && settings.Region is { } region)
+        _selection = settings.Selection;
+        if (_selection.Region.HasValue)
         {
-            _pendingRegion = region;
             ModeRegion.IsChecked = true;
         }
         else
         {
-            _pendingRegion = null;
             ModeFull.IsChecked = true;
         }
 
@@ -162,7 +166,7 @@ public partial class ShellWindow : Window
         settings.Fps = SelectedFps;
         settings.ScaleMode = ScaleFill.IsChecked == true ? "Fill" : ScaleStretch.IsChecked == true ? "Stretch" : "Fit";
         settings.MonitorOpacity = Math.Round(OpacitySlider.Value, 2);
-        settings.SetRegion(ModeRegion.IsChecked == true ? _pendingRegion : null);
+        settings.SetSelection(ModeRegion.IsChecked == true ? _selection : default);
 
         SettingsStore.Save(settings);
     }
@@ -188,7 +192,7 @@ public partial class ShellWindow : Window
 
         if (!string.IsNullOrEmpty(previousKey))
         {
-            var match = _allSources.FirstOrDefault(w => w.Key == previousKey);
+            var match = SourceList.Items.OfType<WindowInfo>().FirstOrDefault(w => w.Key == previousKey);
             if (match is not null)
             {
                 SourceList.SelectedItem = match;
@@ -199,15 +203,6 @@ public partial class ShellWindow : Window
         if (SourceList.Items.Count > 0 && SourceList.SelectedItem is null)
         {
             SourceList.SelectedIndex = 0;
-        }
-        else if (SourceList.Items.Count == 0)
-        {
-            _preview.Stop();
-            _selected = null;
-            PreviewEmpty.Visibility = Visibility.Visible;
-            PreviewBadge.Visibility = Visibility.Collapsed;
-            PreviewSizeBadge.Visibility = Visibility.Collapsed;
-            PreviewBrush.ImageSource = null;
         }
     }
 
@@ -223,8 +218,28 @@ public partial class ShellWindow : Window
         }
 
         var list = filtered.ToList();
+        var previous = list.FirstOrDefault(w => w.Key == _selected?.Key);
         SourceList.ItemsSource = list;
         SourceCount.Text = list.Count.ToString();
+        if (previous is not null)
+        {
+            SourceList.SelectedItem = previous;
+            _selected = previous;
+        }
+        else if (_selected is not null)
+        {
+            _selected = null;
+            _selection = default;
+            _preview.Stop();
+            PreviewEmpty.Visibility = Visibility.Visible;
+            PreviewBadge.Visibility = PreviewSizeBadge.Visibility = Visibility.Collapsed;
+            PreviewBrush.ImageSource = null;
+            StartButton.IsEnabled = false;
+            SelectedTitle.Text = L.Get("NoSelectionTitle");
+            SelectedMeta.Text = L.Get("NoSelectionSub");
+            MetaTitle.Text = MetaResolution.Text = "—";
+            UpdateRegionUi();
+        }
     }
 
     private void OnSearchTextChanged(object sender, TextChangedEventArgs e) => ApplyFilter();
@@ -242,20 +257,8 @@ public partial class ShellWindow : Window
 
         _selected = info;
         // Keep the persisted region when restoring the same source, otherwise start fresh.
-        if (_applyingProfile)
-        {
-            UpdateRegionUi();
-        }
-        else
-        {
-            _pendingRegion = null;
-            if (info.Key == App.Settings.LastSourceKey && App.Settings.UseRegion && App.Settings.Region is { } saved)
-            {
-                var sourceWidth = App.Settings.RegionSourceWidth > 0 ? App.Settings.RegionSourceWidth : info.Width;
-                var sourceHeight = App.Settings.RegionSourceHeight > 0 ? App.Settings.RegionSourceHeight : info.Height;
-                _pendingRegion = RegionMath.Scale(saved, sourceWidth, sourceHeight, info.Width, info.Height);
-            }
-        }
+        if (!_applyingProfile)
+            _selection = info.Key == App.Settings.LastSourceKey ? App.Settings.Selection : default;
         UpdateRegionUi();
 
         SelectedTitle.Text = info.Title;
@@ -279,17 +282,17 @@ public partial class ShellWindow : Window
 
     private void StartPreview()
     {
-        if (_selected is null) return;
+        if (_selected is null || !IsVisible || WindowState == WindowState.Minimized) return;
 
-        var region = ModeRegion.IsChecked == true ? _pendingRegion : null;
+        var selection = ModeRegion.IsChecked == true ? _selection : default;
         _previewBitmap = null;
         PreviewBrush.ImageSource = null;
         PreviewEmpty.Visibility = Visibility.Visible;
 
         try
         {
-            _preview.Start(_selected, region, 15);
             UpdatePreviewOutputSize();
+            _preview.Start(_selected, selection, 15);
             AppLog.Write($"preview start: {_selected.Title} @15fps");
             PreviewBadge.Visibility = Visibility.Visible;
         }
@@ -348,6 +351,8 @@ public partial class ShellWindow : Window
 
     private void OnPreviewSourceSizeChanged(int width, int height)
     {
+        _selection = _selection.WithSourceSizeIfMissing(width, height);
+        UpdateRegionUi();
         PreviewSizeText.Text = $"{width} × {height}";
         MetaResolution.Text = $"{width} × {height}";
     }
@@ -360,7 +365,7 @@ public partial class ShellWindow : Window
         if (RegionButton is null || RegionLabel is null) return; // fires while XAML is still loading
         var regionMode = ModeRegion.IsChecked == true;
         RegionButton.IsEnabled = _selected is not null && regionMode;
-        if (!regionMode) _pendingRegion = null;
+        if (!regionMode) _selection = default;
         UpdateRegionUi();
         if (_selected is not null) StartPreview();
     }
@@ -374,7 +379,9 @@ public partial class ShellWindow : Window
         }
 
         StatusLine.Text = L.Get("MsgGrabbing");
-        var snapshot = await SnapshotService.GrabAsync(_selected);
+        var source = _selected;
+        var snapshot = await SnapshotService.GrabAsync(source);
+        if (_selected != source) return;
         if (snapshot is null)
         {
             StatusLine.Text = L.Get("MsgSnapshotFailed2");
@@ -382,13 +389,11 @@ public partial class ShellWindow : Window
             return;
         }
 
-        var selector = new RegionSelectorWindow(_selected, snapshot, _pendingRegion);
+        var selector = new RegionSelectorWindow(source, snapshot, _selection.Resolve(snapshot.PixelWidth, snapshot.PixelHeight));
         var accepted = selector.ShowDialog();
-        if (accepted == true && selector.Result is { IsEmpty: false } region)
+        if (accepted == true && _selected == source && selector.Result is { IsEmpty: false } region)
         {
-            _pendingRegion = region;
-            App.Settings.RegionSourceWidth = snapshot.PixelWidth;
-            App.Settings.RegionSourceHeight = snapshot.PixelHeight;
+            _selection = new RegionSelection(region, snapshot.PixelWidth, snapshot.PixelHeight);
             ModeRegion.IsChecked = true;
             UpdateRegionUi();
             StartPreview();
@@ -404,7 +409,9 @@ public partial class ShellWindow : Window
     {
         var enabled = ModeRegion.IsChecked == true;
         RegionButton.IsEnabled = enabled && _selected is not null;
-        RegionLabel.Text = _pendingRegion is { IsEmpty: false } region
+        var crop = _preview?.Source?.Key == _selected?.Key && _preview is not null
+            ? _selection.Resolve(_preview.SourceWidth, _preview.SourceHeight) : _selection.Region;
+        RegionLabel.Text = crop is { IsEmpty: false } region
             ? $"{region.X}, {region.Y} · {region.Width} × {region.Height}"
             : enabled ? L.Get("ScopeNone") : L.Get("ScopeFullValue");
     }
@@ -557,17 +564,13 @@ public partial class ShellWindow : Window
         _profileCursor = (_profileCursor + 1) % profiles.Count;
         var profile = profiles[_profileCursor];
         ApplyProfile(profile);
-        ShowToast(profile.Name);
     }
 
     public void ApplyProfile(MonitorProfile profile)
     {
         var match = _allSources.FirstOrDefault(w => w.Key == profile.SourceKey);
-        if (match is null)
-        {
-            match = _allSources.FirstOrDefault(w => w.Title == profile.SourceTitle);
-            if (match is not null) ShowToast(L.Get("ProfileMissing"));
-        }
+        bool matchedByTitle = match is null;
+        match ??= _allSources.FirstOrDefault(w => w.Title == profile.SourceTitle);
 
         if (match is null)
         {
@@ -582,15 +585,8 @@ public partial class ShellWindow : Window
         ModeFull.IsChecked = !profile.UseRegion;
         _suppressUiEvents = false;
 
-        _pendingRegion = profile.UseRegion && profile.RegionWidth > 0
-            ? RegionMath.Scale(
-                new PixelRect(profile.RegionX, profile.RegionY, profile.RegionWidth, profile.RegionHeight),
-                profile.RegionSourceWidth > 0 ? profile.RegionSourceWidth : match.Width,
-                profile.RegionSourceHeight > 0 ? profile.RegionSourceHeight : match.Height,
-                match.Width, match.Height)
-            : null;
-
-        UpdateRegionUi();
+        if (!SourceList.Items.Contains(match)) SearchBox.Clear();
+        _selection = profile.Selection;
         _applyingProfile = true;
         try
         {
@@ -607,6 +603,13 @@ public partial class ShellWindow : Window
         {
             _applyingProfile = false;
         }
+        UpdateRegionUi();
+        if (App.Monitor is not null)
+        {
+            SaveUiToSettings();
+            App.ApplyMonitoringPreset(match);
+        }
+        ShowToast(matchedByTitle ? L.Get("ProfileMissing") : profile.Name);
     }
 
     private void OnLanguageClick(object sender, RoutedEventArgs e)

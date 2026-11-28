@@ -8,6 +8,28 @@ namespace PipSentry.Tests;
 public class SettingsTests
 {
     [Fact]
+    public void PresetAndSettingsKeepTheSameOriginalFrameAcrossRepeatedLoads()
+    {
+        var profile = new MonitorProfile { UseRegion = true, RegionX = 480, RegionY = 270,
+            RegionWidth = 240, RegionHeight = 120, RegionSourceWidth = 960, RegionSourceHeight = 540 };
+        var settings = new AppSettings();
+        settings.SetSelection(profile.Selection);
+        var loaded = JsonSerializer.Deserialize<AppSettings>(JsonSerializer.Serialize(settings))!;
+        var expected = new PixelRect(320, 180, 160, 80);
+        Assert.Equal(expected, profile.Selection.Resolve(640, 360));
+        Assert.Equal(expected, loaded.Selection.Resolve(640, 360));
+        Assert.Equal(profile.Selection.Region, loaded.Selection.Resolve(960, 540));
+    }
+
+    [Fact]
+    public void OlderSettingsWithoutFrameDimensionsUseFirstActualFrameAsReference()
+    {
+        var selection = new RegionSelection(new PixelRect(500, 200, 100, 120));
+        selection = selection.WithSourceSizeIfMissing(640, 360).WithSourceSizeIfMissing(960, 540);
+        Assert.Equal(new PixelRect(750, 300, 150, 180), selection.Resolve(960, 540));
+    }
+
+    [Fact]
     public void RoundTrip_PreservesRegionAndUiOptions()
     {
         var original = new AppSettings

@@ -23,10 +23,8 @@ public partial class MonitorWindow : Window
     private DateTime _lastStats = DateTime.UtcNow;
     private bool _paused;
     private bool _clickThrough;
-    private PixelRect? _region;
+    private RegionSelection _selection;
     private double _aspect = 16.0 / 9.0;
-    private int _sourceWidth;
-    private int _sourceHeight;
     private bool _chromeVisible;
 
     public MonitorWindow()
@@ -69,16 +67,13 @@ public partial class MonitorWindow : Window
 
     // ---------------------------------------------------------------- configure
 
-    public void Apply(WindowInfo source, AppSettings settings)
+    public void Apply(WindowInfo source, AppSettings settings, bool preserveWindow = false)
     {
         _source = source;
-        _region = settings.Region;
-        if (_region is { IsEmpty: false } stored && settings.RegionSourceWidth > 0 && settings.RegionSourceHeight > 0)
-        {
-            _region = RegionMath.Scale(stored, settings.RegionSourceWidth, settings.RegionSourceHeight, source.Width, source.Height);
-        }
-
-        _paused = false;
+        _selection = settings.Selection;
+        if (!preserveWindow) _paused = false;
+        _bitmap = null;
+        VideoBrush.ImageSource = null;
         TitleText.Text = source.Title;
 
         ApplyScaleMode(settings.ScaleMode);
@@ -94,10 +89,12 @@ public partial class MonitorWindow : Window
         _aspect = source.Width > 0 && source.Height > 0
             ? (double)source.Width / source.Height
             : 16.0 / 9.0;
-        if (_region is { IsEmpty: false } region) _aspect = (double)region.Width / region.Height;
+        if (_selection.Region is { IsEmpty: false } region) _aspect = (double)region.Width / region.Height;
 
-        RestoreWindowBounds(settings);
-        StartCapture(settings);
+        if (!preserveWindow) RestoreWindowBounds(settings);
+        if (preserveWindow && !IsVisible && settings.StopWhenHidden) StopCapture();
+        else StartCapture(settings, hidden: preserveWindow && !IsVisible);
+        PauseButton.Tag = (Geometry)FindResource(_paused ? "IcoPlay" : "IcoPause");
         UpdateStatusOverlay();
     }
 
@@ -122,7 +119,7 @@ public partial class MonitorWindow : Window
         }
     }
 
-    private void StartCapture(AppSettings settings)
+    private void StartCapture(AppSettings settings, bool hidden = false)
     {
         if (_source is null) return;
 
@@ -132,13 +129,11 @@ public partial class MonitorWindow : Window
         _controller.StateChanged += OnStateChanged;
         _controller.SourceSizeChanged += OnSourceSize;
         _controller.BlankDetected += () => App.Toast(L.Get("MsgBlankScreen"));
-        _controller.Start(_source, _region, settings.Fps);
         _controller.SetCaptureCursor(settings.CaptureCursor);
         UpdateOutputSize();
+        _controller.Start(_source, _selection, settings.Fps, paused: hidden || (_paused && _bitmap is not null));
 
-        _bitmap = null;
-        VideoBrush.ImageSource = null;
-        _statsTimer.Start();
+        if (!hidden) _statsTimer.Start();
     }
 
     /// <summary>Tells the engine what the video area can actually show, so it can downscale before readback.</summary>
@@ -158,7 +153,7 @@ public partial class MonitorWindow : Window
         {
             _statsTimer.Start();
             if (_controller is null) StartCapture(App.Settings);
-            else _controller.Resume();
+            else if (!_paused || _bitmap is null) _controller.Resume();
             UpdateOutputSize();
         }
         else
@@ -180,7 +175,7 @@ public partial class MonitorWindow : Window
 
     private void OnFrame(CapturedFrame frame)
     {
-        if (frame.Width <= 0 || frame.Height <= 0) return;
+        if ((_paused && _bitmap is not null) || frame.Width <= 0 || frame.Height <= 0) return;
 
         if (_bitmap is null || _bitmap.PixelWidth != frame.Width || _bitmap.PixelHeight != frame.Height)
         {
@@ -189,6 +184,7 @@ public partial class MonitorWindow : Window
         }
 
         _bitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Buffer, frame.Stride, 0);
+        if (_paused) _controller?.Pause();
         _lastFrames++;
         StatusOverlay.Visibility = _paused ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -197,23 +193,15 @@ public partial class MonitorWindow : Window
     {
         if (width <= 0 || height <= 0) return;
 
-        if (_region is { IsEmpty: false } region && _sourceWidth > 0 && _sourceHeight > 0 && (_sourceWidth != width || _sourceHeight != height))
+        var anchored = _selection.WithSourceSizeIfMissing(width, height);
+        if (anchored != _selection && App.Settings.Selection == _selection && _source?.Key == App.Settings.LastSourceKey)
         {
-            _region = RegionMath.Scale(region, _sourceWidth, _sourceHeight, width, height);
-            _aspect = (double)_region.Value.Width / _region.Value.Height;
-            _controller?.SetRegion(_region);
-            App.Settings.SetRegion(_region);
-            App.Settings.RegionSourceWidth = width;
-            App.Settings.RegionSourceHeight = height;
+            App.Settings.SetSelection(anchored);
             SettingsStore.Save(App.Settings);
         }
-        else if (_region is null)
-        {
-            _aspect = (double)width / height;
-        }
-
-        _sourceWidth = width;
-        _sourceHeight = height;
+        _selection = anchored;
+        var region = _selection.Resolve(width, height);
+        _aspect = region is { } crop ? (double)crop.Width / crop.Height : (double)width / height;
     }
 
     private void OnStateChanged(CaptureState state, string? message)
@@ -328,7 +316,7 @@ public partial class MonitorWindow : Window
         _paused = !_paused;
         if (_paused)
         {
-            _controller?.Pause();
+            if (_bitmap is not null) _controller?.Pause();
             PauseButton.Tag = (Geometry)FindResource("IcoPlay");
             ShowStatus(L.Get("Paused"), L.Get("PausedHint"), Native.DWMWCP_DEFAULT);
         }
@@ -346,23 +334,20 @@ public partial class MonitorWindow : Window
 
     private async System.Threading.Tasks.Task SaveScreenshotAsync()
     {
-        if (_source is null) return;
         try
         {
-            var snapshot = await SnapshotService.GrabAsync(_source);
-            if (snapshot is null)
+            if (_bitmap is null)
             {
                 App.Toast(L.Get("MsgNoFrame"));
                 return;
             }
 
+            var snapshot = _bitmap.Clone();
+            snapshot.Freeze();
+            var timestamp = DateTime.Now;
             var directory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PipSentry");
-            Directory.CreateDirectory(directory);
-            var path = Path.Combine(directory, $"PipSentry_{DateTime.Now:yyyyMMdd_HHmmss}.png");
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(snapshot));
-            using (var stream = File.Create(path)) encoder.Save(stream);
+            var path = await System.Threading.Tasks.Task.Run(() => ScreenshotFile.Save(snapshot, directory, timestamp));
             App.Toast(L.Get("MsgShotSaved") + Path.GetFileName(path));
         }
         catch (Exception ex)
@@ -385,23 +370,26 @@ public partial class MonitorWindow : Window
 
     private async void OnRedrawRegion(object sender, RoutedEventArgs e)
     {
-        if (_source is null) return;
-        var snapshot = await SnapshotService.GrabAsync(_source);
+        var source = _source;
+        if (source is null) return;
+        var snapshot = await SnapshotService.GrabAsync(source);
+        if (_source != source) return;
         if (snapshot is null)
         {
             App.Toast(L.Get("MsgSnapshotFailed"));
             return;
         }
 
-        var selector = new RegionSelectorWindow(_source, snapshot, _region);
-        if (selector.ShowDialog() == true && selector.Result is { IsEmpty: false } region)
+        var selector = new RegionSelectorWindow(source, snapshot, _selection.Resolve(snapshot.PixelWidth, snapshot.PixelHeight));
+        if (selector.ShowDialog() == true && _source == source && selector.Result is { IsEmpty: false } region)
         {
-            _region = region;
+            _selection = new RegionSelection(region, snapshot.PixelWidth, snapshot.PixelHeight);
             _aspect = (double)region.Width / region.Height;
-            App.Settings.SetRegion(region);
-            App.Settings.UseRegion = true;
+            App.Settings.SetSelection(_selection);
             SettingsStore.Save(App.Settings);
-            _controller?.SetRegion(region);
+            _bitmap = null;
+            VideoBrush.ImageSource = null;
+            StartCapture(App.Settings);
             if (App.Shell is not null) App.Shell.RefreshFromSettings();
             App.Toast(L.Format("MsgRegionApplied", region.Width, region.Height));
         }
@@ -420,18 +408,7 @@ public partial class MonitorWindow : Window
         }
 
         Add(_paused ? L.Get("MenuResume") : L.Get("MenuPause"), TogglePause);
-        Add(L.Get("MenuScreenshot"), async () =>
-        {
-            if (_source is null) return;
-            var snapshot = await SnapshotService.GrabAsync(_source);
-            if (snapshot is null) return;
-            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PipSentry");
-            Directory.CreateDirectory(directory);
-            var path = Path.Combine(directory, $"PipSentry_{DateTime.Now:yyyyMMdd_HHmmss}.png");
-            var encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(snapshot));
-            using (var stream = File.Create(path)) encoder.Save(stream);
-        });
+        Add(L.Get("MenuScreenshot"), SaveScreenshot);
         menu.Items.Add(new System.Windows.Controls.Separator());
         Add(Topmost ? L.Get("MenuTopmostOff") : L.Get("MenuTopmostOn"), () => OnToggleTopmost(this, new RoutedEventArgs()));
         Add(_clickThrough ? L.Get("MenuClickThroughOff") : L.Get("MenuClickThrough"), () => SetClickThrough(!_clickThrough));
