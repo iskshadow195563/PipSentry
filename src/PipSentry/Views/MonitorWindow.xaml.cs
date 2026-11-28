@@ -17,6 +17,8 @@ public partial class MonitorWindow : Window
 {
     private CaptureController? _controller;
     private WriteableBitmap? _bitmap;
+    private GpuImagePresenter? _gpu;
+    private bool HasFrame => VideoBrush.ImageSource is not null;
     private WindowInfo? _source;
     private readonly DispatcherTimer _statsTimer;
     private int _lastFrames;
@@ -53,6 +55,7 @@ public partial class MonitorWindow : Window
         Closed += OnClosedInternal;
         Loaded += (_, _) => ShowToolbar(false);
         SizeChanged += (_, _) => UpdateOutputSize();
+        DpiChanged += (_, _) => UpdateOutputSize();
         IsVisibleChanged += OnVisibilityChanged;
     }
 
@@ -61,6 +64,7 @@ public partial class MonitorWindow : Window
         WindowEffects.ApplyDarkChrome(this);
         WindowEffects.ApplyRoundedCorners(this);
         WindowEffects.HideFromAltTab(this);
+        if (_clickThrough) WindowEffects.SetClickThrough(this, true);
         var handle = new WindowInteropHelper(this).Handle;
         HwndSource.FromHwnd(handle)?.AddHook(WndProc);
     }
@@ -72,8 +76,7 @@ public partial class MonitorWindow : Window
         _source = source;
         _selection = settings.Selection;
         if (!preserveWindow) _paused = false;
-        _bitmap = null;
-        VideoBrush.ImageSource = null;
+        ClearFrame();
         TitleText.Text = source.Title;
 
         ApplyScaleMode(settings.ScaleMode);
@@ -124,14 +127,15 @@ public partial class MonitorWindow : Window
         if (_source is null) return;
 
         _controller?.Dispose();
-        _controller = new CaptureController(Dispatcher);
+        bool hardware = RenderCapability.Tier >= 0x10000 && RenderOptions.ProcessRenderMode != RenderMode.SoftwareOnly;
+        _controller = new CaptureController(Dispatcher, gpuOutput: hardware);
         _controller.FrameReady += OnFrame;
         _controller.StateChanged += OnStateChanged;
         _controller.SourceSizeChanged += OnSourceSize;
         _controller.BlankDetected += () => App.Toast(L.Get("MsgBlankScreen"));
         _controller.SetCaptureCursor(settings.CaptureCursor);
         UpdateOutputSize();
-        _controller.Start(_source, _selection, settings.Fps, paused: hidden || (_paused && _bitmap is not null));
+        _controller.Start(_source, _selection, settings.Fps, paused: hidden || (_paused && HasFrame));
 
         if (!hidden) _statsTimer.Start();
     }
@@ -153,7 +157,7 @@ public partial class MonitorWindow : Window
         {
             _statsTimer.Start();
             if (_controller is null) StartCapture(App.Settings);
-            else if (!_paused || _bitmap is null) _controller.Resume();
+            else if (!_paused || !HasFrame) _controller.Resume();
             UpdateOutputSize();
         }
         else
@@ -175,18 +179,105 @@ public partial class MonitorWindow : Window
 
     private void OnFrame(CapturedFrame frame)
     {
-        if ((_paused && _bitmap is not null) || frame.Width <= 0 || frame.Height <= 0) return;
+        if ((_paused && HasFrame) || frame.Width <= 0 || frame.Height <= 0) return;
 
-        if (_bitmap is null || _bitmap.PixelWidth != frame.Width || _bitmap.PixelHeight != frame.Height)
+        if (frame.Gpu is not null)
         {
-            _bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
-            VideoBrush.ImageSource = _bitmap;
+            if (!PresentGpu(frame)) return;
         }
-
-        _bitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Buffer, frame.Stride, 0);
+        else
+        {
+            if (_bitmap is null || _bitmap.PixelWidth != frame.Width || _bitmap.PixelHeight != frame.Height)
+            {
+                _bitmap = new WriteableBitmap(frame.Width, frame.Height, 96, 96, PixelFormats.Bgra32, null);
+                VideoBrush.ImageSource = _bitmap;
+                ReleaseGpu();
+            }
+            _bitmap.WritePixels(new Int32Rect(0, 0, frame.Width, frame.Height), frame.Buffer, frame.Stride, 0);
+        }
         if (_paused) _controller?.Pause();
         _lastFrames++;
         StatusOverlay.Visibility = _paused ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private bool PresentGpu(CapturedFrame frame)
+    {
+        GpuImagePresenter? replacement = null;
+        try
+        {
+            var presenter = _gpu;
+            if (presenter is null || presenter.Owner != frame.Gpu)
+            {
+                replacement = new GpuImagePresenter(frame.Gpu!, new WindowInteropHelper(this).EnsureHandle());
+                presenter = replacement;
+            }
+            if (!presenter.Present(frame)) return false;
+            if (replacement is not null)
+            {
+                VideoBrush.ImageSource = replacement.Image;
+                ReleaseGpu();
+                _gpu = replacement;
+                _gpu.Image.IsFrontBufferAvailableChanged += OnGpuFrontBufferChanged;
+                replacement = null;
+                _bitmap = null;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is SharpDX.SharpDXException or System.Runtime.InteropServices.COMException
+            or InvalidOperationException or NotSupportedException or ArgumentException)
+        {
+            _controller?.DisableGpuOutput();
+            return false;
+        }
+        finally { replacement?.Dispose(); }
+    }
+
+    private void ClearFrame()
+    {
+        VideoBrush.ImageSource = null;
+        _bitmap = null;
+        ReleaseGpu();
+    }
+
+    private void ReleaseGpu()
+    {
+        if (_gpu is null) return;
+        var presenter = _gpu;
+        _gpu = null;
+        presenter.Image.IsFrontBufferAvailableChanged -= OnGpuFrontBufferChanged;
+        presenter.Dispose();
+    }
+
+    private void OnGpuFrontBufferChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        var presenter = _gpu;
+        if (presenter is null || sender != presenter.Image || (bool)e.NewValue) return;
+        _controller?.DisableGpuOutput();
+        // A paused source won't send another frame. Preserve its last image after WPF's callback returns.
+        Dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
+        {
+            if (_gpu != presenter) return;
+            try
+            {
+                var snapshot = presenter.Snapshot();
+                if (snapshot is null) return;
+                _bitmap = new WriteableBitmap(snapshot);
+                VideoBrush.ImageSource = _bitmap;
+                ReleaseGpu();
+            }
+            catch (Exception ex) when (ex is SharpDX.SharpDXException or System.Runtime.InteropServices.COMException)
+            {
+                // A removed device cannot be read. The next CPU frame can still restore live video.
+            }
+        }));
+    }
+
+    private BitmapSource? DisplayedSnapshot()
+    {
+        if (_gpu is not null) return _gpu.Snapshot();
+        var snapshot = _bitmap?.Clone();
+        snapshot?.Freeze();
+        return snapshot;
     }
 
     private void OnSourceSize(int width, int height)
@@ -250,9 +341,9 @@ public partial class MonitorWindow : Window
 
         FpsText.Text = $"{fps} FPS";
         var compatibility = _controller?.CompatibilityMode == true ? " · " + L.Get("CompatMode") : string.Empty;
-        StatsText.Text = _bitmap is null
-            ? L.Get("WaitingFrame") + compatibility
-            : $"{_bitmap.PixelWidth} × {_bitmap.PixelHeight}{compatibility}";
+        StatsText.Text = HasFrame
+            ? $"{_gpu?.Image.PixelWidth ?? _bitmap!.PixelWidth} × {_gpu?.Image.PixelHeight ?? _bitmap!.PixelHeight}{compatibility}"
+            : L.Get("WaitingFrame") + compatibility;
     }
 
     // ---------------------------------------------------------------- chrome
@@ -316,7 +407,7 @@ public partial class MonitorWindow : Window
         _paused = !_paused;
         if (_paused)
         {
-            if (_bitmap is not null) _controller?.Pause();
+            if (HasFrame) _controller?.Pause();
             PauseButton.Tag = (Geometry)FindResource("IcoPlay");
             ShowStatus(L.Get("Paused"), L.Get("PausedHint"), Native.DWMWCP_DEFAULT);
         }
@@ -336,14 +427,13 @@ public partial class MonitorWindow : Window
     {
         try
         {
-            if (_bitmap is null)
+            var snapshot = DisplayedSnapshot();
+            if (snapshot is null)
             {
                 App.Toast(L.Get("MsgNoFrame"));
                 return;
             }
 
-            var snapshot = _bitmap.Clone();
-            snapshot.Freeze();
             var timestamp = DateTime.Now;
             var directory = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PipSentry");
@@ -387,8 +477,7 @@ public partial class MonitorWindow : Window
             _aspect = (double)region.Width / region.Height;
             App.Settings.SetSelection(_selection);
             SettingsStore.Save(App.Settings);
-            _bitmap = null;
-            VideoBrush.ImageSource = null;
+            ClearFrame();
             StartCapture(App.Settings);
             if (App.Shell is not null) App.Shell.RefreshFromSettings();
             App.Toast(L.Format("MsgRegionApplied", region.Width, region.Height));
@@ -609,6 +698,7 @@ public partial class MonitorWindow : Window
     {
         _statsTimer.Stop();
         StopCapture();
+        ClearFrame();
         if (_source is not null && App.Settings.HasMonitorBounds)
         {
             App.Settings.MonitorLeft = Left;

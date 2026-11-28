@@ -1,8 +1,9 @@
 using System;
+using SharpDX.Direct3D11;
 
 namespace PipSentry.Capture;
 
-/// <summary>BGRA32 frame lent from the engine pool. Caller must call Release.</summary>
+/// <summary>A borrowed BGRA32 frame. GPU delivery is opt-in for the monitor.</summary>
 public sealed class CapturedFrame
 {
     private Action<byte[]>? _release;
@@ -15,6 +16,23 @@ public sealed class CapturedFrame
     internal CapturedFrame(byte[] buffer, int width, int height, long timestamp, Action<byte[]> release)
     {
         Init(buffer, width, height, timestamp, release, null);
+    }
+
+    internal CapturedFrame(GpuFramePool owner, Texture2D texture, int width, int height)
+    {
+        Gpu = owner;
+        Texture = texture;
+        Width = width;
+        Height = height;
+    }
+
+    internal GpuFramePool? Gpu { get; }
+    internal Texture2D? Texture { get; }
+
+    internal void BorrowTexture(long timestamp, Action<CapturedFrame> returnFrame)
+    {
+        Timestamp = timestamp;
+        _return = returnFrame;
     }
 
     public byte[] Buffer { get; private set; } = Array.Empty<byte>();
@@ -36,11 +54,10 @@ public sealed class CapturedFrame
     public void Release()
     {
         var release = _release;
-        if (release is null) return;
         _release = null;
         var returnFrame = _return;
         _return = null;
-        release(Buffer);
+        release?.Invoke(Buffer);
         returnFrame?.Invoke(this);
     }
 }

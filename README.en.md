@@ -66,6 +66,10 @@ The gear in the header (or 設定 in the tray) opens the settings window: curren
 
 ## Performance
 
+Since 1.7.2 the floating window displays WGC textures directly on the GPU. Screenshots read the displayed frame on demand. Unsupported graphics configurations use a bitmap, and GDI adapts its scaling quality to the requested frame rate. The preview and the command-line benchmark use the CPU bitmap path.
+
+### Earlier CPU readback benchmarks
+
 Test machine: Windows 11 x64, 3840×2160 (150% scale), 32 threads. Every number comes from the built-in `--bench` (10 seconds per scenario). Each value is the stable one of three runs.
 
 | Scenario | Before | After |
@@ -77,7 +81,7 @@ Test machine: Windows 11 x64, 3840×2160 (150% scale), 32 threads. Every number 
 | Overlay hidden | 5.5% of one core (still capturing in the background) | 0 MB/s, about 1–2% of one core (capture stopped) |
 | Start until the window appears | 611–673 ms | 614–671 ms |
 
-- MB/s is the number of pixels moved from GPU back to CPU per frame. `--bench` counts it directly.
+- MB/s describes the pixel throughput delivered to the benchmark callback. The floating window's GPU presentation is measured separately.
 - GPU: `GPU Engine(*)` counters. The 3D engine drops from about 6.7% to 0.47%.
 - Memory: working set is about 123–125 MB after 10 seconds of capture. Under the same load for 120 seconds it stays at 125 MB (no growth).
 - The "before" preview figure stands in for 20 fps full-size capture (older versions had no output cap).

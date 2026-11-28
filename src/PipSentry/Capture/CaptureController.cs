@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Media.Imaging;
@@ -24,18 +25,30 @@ public sealed class CaptureController : IDisposable
     private readonly Func<ICaptureEngine> _createFallback;
     private volatile ICaptureEngine? _engine;
     private volatile bool _disposed;
-    private int _pendingFrames;
+    private readonly object _frameGate = new();
+    private CapturedFrame? _pendingFrame;
+    private DispatcherOperation? _delivery;
+    private volatile bool _gpuOutput;
     private RegionSelection _selection;
     private int _fps;
     private int _outputWidth;
     private int _outputHeight;
     private bool _captureCursor;
     private volatile bool _paused;
-    private int _blankStreak;
+    private long _firstBlank, _nextBlankCheck;
     private bool _blankReported;
 
     public CaptureController(Dispatcher dispatcher)
         : this(dispatcher, () => new WgcCaptureEngine(), () => new GdiCaptureEngine()) { }
+
+    internal CaptureController(Dispatcher dispatcher, bool gpuOutput) : this(dispatcher) => _gpuOutput = gpuOutput;
+
+    internal void DisableGpuOutput()
+    {
+        _gpuOutput = false;
+        if (_engine is WgcCaptureEngine wgc) wgc.UseGpuFrames = false;
+        DiscardPending();
+    }
 
     internal CaptureController(Dispatcher dispatcher, Func<ICaptureEngine> createPrimary, Func<ICaptureEngine> createFallback)
     {
@@ -66,7 +79,7 @@ public sealed class CaptureController : IDisposable
         _selection = selection;
         _fps = fps;
         _paused = paused;
-        _blankStreak = 0;
+        _firstBlank = _nextBlankCheck = 0;
         _blankReported = false;
 
         try
@@ -85,6 +98,7 @@ public sealed class CaptureController : IDisposable
     {
         CompatibilityMode = compatibility;
         _engine = engine;
+        if (engine is WgcCaptureEngine wgc) wgc.UseGpuFrames = _gpuOutput;
         engine.FrameReady += frame => OnEngineFrame(engine, frame);
         engine.Failed += error => _dispatcher.BeginInvoke(new Action(() => OnEngineFailed(engine, error)));
         engine.SourceClosed += () => _dispatcher.BeginInvoke(new Action(() =>
@@ -114,33 +128,36 @@ public sealed class CaptureController : IDisposable
     {
         var previous = _engine;
         _engine = null;
+        DiscardPending();
         previous?.Dispose();
     }
 
-    /// <summary>Samples a small grid; the frame counts as blank when almost every sample is near black.</summary>
-    private static bool LooksBlank(CapturedFrame frame)
+    private void CheckBlank(CapturedFrame frame)
     {
-        if (frame.Width < 8 || frame.Height < 8) return false;
-
-        var buffer = frame.Buffer;
-        var stride = frame.Stride;
-        var dark = 0;
-        var samples = 0;
-
-        for (var gy = 1; gy <= 4; gy++)
+        if (BlankDetected is null || _blankReported || frame.Width < 8 || frame.Height < 8) return;
+        long now = Stopwatch.GetTimestamp();
+        if (now < _nextBlankCheck) return;
+        _nextBlankCheck = now + Stopwatch.Frequency / 2;
+        var samples = frame.Gpu?.ReadBlankSamples(frame);
+        var buffer = samples ?? frame.Buffer;
+        int dark = 0;
+        for (int row = 0; row < 4; row++)
         {
-            var y = frame.Height * gy / 5;
-            for (var gx = 1; gx <= 6; gx++)
+            int y = frame.Height * (row + 1) / 5;
+            for (int col = 0; col < 6; col++)
             {
-                var x = frame.Width * gx / 7;
-                var offset = (y * stride) + (x * 4);
-                if (offset + 3 >= buffer.Length) continue;
-                samples++;
+                int x = frame.Width * (col + 1) / 7;
+                int offset = samples is null ? y * frame.Stride + x * 4 : (row * 6 + col) * 4;
                 if (buffer[offset] <= 8 && buffer[offset + 1] <= 8 && buffer[offset + 2] <= 8) dark++;
             }
         }
-
-        return samples > 0 && dark >= samples * 9 / 10;
+        if (dark < 21) _firstBlank = 0;
+        else if (_firstBlank == 0) _firstBlank = now;
+        else if (now - _firstBlank >= 30L * Stopwatch.Frequency / Math.Clamp(_fps, 1, 240))
+        {
+            _blankReported = true;
+            BlankDetected.Invoke();
+        }
     }
 
     private void OnSourceSizeChanged(ICaptureEngine engine, int width, int height)
@@ -154,55 +171,77 @@ public sealed class CaptureController : IDisposable
 
     private void OnEngineFrame(ICaptureEngine engine, CapturedFrame frame)
     {
-        if (_disposed || _paused || _engine != engine)
+        CapturedFrame? discard;
+        lock (_frameGate)
         {
-            frame.Release();
-            return;
+            if (_disposed || _paused || _engine != engine || (frame.Gpu is not null && !_gpuOutput) || _dispatcher.HasShutdownStarted)
+            {
+                discard = frame;
+            }
+            else
+            {
+                discard = _pendingFrame;
+                if (discard is not null) Interlocked.Increment(ref DroppedFrames);
+                _pendingFrame = frame;
+                if (_delivery is null)
+                {
+                    _delivery = _dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(DeliverLatest));
+                    _delivery.Aborted += DeliveryAborted;
+                    if (_delivery.Status == DispatcherOperationStatus.Aborted)
+                    {
+                        _delivery = null;
+                        _pendingFrame = null;
+                        discard = frame;
+                    }
+                }
+            }
         }
+        discard?.Release();
+    }
 
-        if (Interlocked.Increment(ref _pendingFrames) > 2)
+    private void DeliverLatest()
+    {
+        CapturedFrame? frame;
+        lock (_frameGate)
         {
-            Interlocked.Decrement(ref _pendingFrames);
-            Interlocked.Increment(ref DroppedFrames);
-            frame.Release();
-            return;
+            frame = _pendingFrame;
+            _pendingFrame = null;
+            _delivery = null;
         }
-
+        if (frame is null) return;
         try
         {
-            _dispatcher.BeginInvoke(DispatcherPriority.Render, new Action(() =>
-            {
-                Interlocked.Decrement(ref _pendingFrames);
-                if (_disposed || _paused || _engine != engine) { frame.Release(); return; }
-                Interlocked.Increment(ref DeliveredFrames);
-                try
-                {
-                    if (!_blankReported && LooksBlank(frame))
-                    {
-                        if (++_blankStreak >= 30)
-                        {
-                            _blankReported = true;
-                            BlankDetected?.Invoke();
-                        }
-                    }
-                    else if (_blankStreak > 0)
-                    {
-                        _blankStreak = 0;
-                    }
+            if (_paused || _disposed) return;
+            Interlocked.Increment(ref DeliveredFrames);
+            try { CheckBlank(frame); }
+            catch (SharpDX.SharpDXException) when (frame.Gpu is not null) { DisableGpuOutput(); return; }
+            FrameReady?.Invoke(frame);
+        }
+        finally { frame.Release(); }
+    }
 
-                    FrameReady?.Invoke(frame);
-                }
-                finally
-                {
-                    frame.Release();
-                }
-            }));
-        }
-        catch
+    private void DeliveryAborted(object? sender, EventArgs e)
+    {
+        CapturedFrame? discard;
+        lock (_frameGate)
         {
-            Interlocked.Decrement(ref _pendingFrames);
-            frame.Release();
+            if (_delivery != sender) return;
+            _delivery = null;
+            discard = _pendingFrame;
+            _pendingFrame = null;
         }
+        discard?.Release();
+    }
+
+    private void DiscardPending()
+    {
+        CapturedFrame? discard;
+        lock (_frameGate)
+        {
+            discard = _pendingFrame;
+            _pendingFrame = null;
+        }
+        discard?.Release();
     }
 
     private void OnEngineFailed(ICaptureEngine engine, Exception exception)
@@ -229,6 +268,8 @@ public sealed class CaptureController : IDisposable
     {
         _paused = true;
         _engine?.SetPaused(true);
+        DiscardPending();
+        _firstBlank = 0;
         if (State == CaptureState.Running) SetState(CaptureState.Paused, null);
     }
 

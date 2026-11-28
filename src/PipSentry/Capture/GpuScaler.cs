@@ -1,5 +1,4 @@
 using System;
-using System.Runtime.InteropServices;
 using SharpDX;
 using SharpDX.Direct2D1;
 using SharpDX.Direct3D11;
@@ -10,7 +9,7 @@ using D2DDeviceContext = SharpDX.Direct2D1.DeviceContext;
 
 namespace PipSentry.Capture;
 
-/// <summary>GPU downscale of the captured frame, so only display-sized pixels come back to the CPU.</summary>
+/// <summary>Crops and scales a capture into a reusable GPU render target.</summary>
 internal sealed class GpuScaler : IDisposable
 {
     private readonly D3D11Device _device;
@@ -20,7 +19,7 @@ internal sealed class GpuScaler : IDisposable
     private D2DDeviceContext? _context;
     private Texture2D? _target;
     private Bitmap1? _targetBitmap;
-    private Texture2D? _staging;
+    internal Texture2D Output => _target!;
     private int _width;
     private int _height;
 
@@ -48,7 +47,6 @@ internal sealed class GpuScaler : IDisposable
 
             _targetBitmap?.Dispose();
             _target?.Dispose();
-            _staging?.Dispose();
 
             _target = new Texture2D(_device, new Texture2DDescription
             {
@@ -70,20 +68,6 @@ internal sealed class GpuScaler : IDisposable
                     new PixelFormat(Format.B8G8R8A8_UNorm, SharpDX.Direct2D1.AlphaMode.Ignore), 96, 96, BitmapOptions.Target, null);
                 _targetBitmap = new Bitmap1(_context, surface, properties);
             }
-
-            _staging = new Texture2D(_device, new Texture2DDescription
-            {
-                Width = width,
-                Height = height,
-                MipLevels = 1,
-                ArraySize = 1,
-                Format = Format.B8G8R8A8_UNorm,
-                SampleDescription = new SampleDescription(1, 0),
-                Usage = ResourceUsage.Staging,
-                BindFlags = BindFlags.None,
-                CpuAccessFlags = CpuAccessFlags.Read,
-                OptionFlags = ResourceOptionFlags.None,
-            });
 
             _width = width;
             _height = height;
@@ -121,7 +105,6 @@ internal sealed class GpuScaler : IDisposable
             _context.EndDraw();
             _context.Transform = new RawMatrix3x2(1, 0, 0, 1, 0, 0);
 
-            _device.ImmediateContext.CopyResource(_target, _staging);
             return true;
         }
         catch (Exception)
@@ -131,28 +114,9 @@ internal sealed class GpuScaler : IDisposable
         }
     }
 
-    public void CopyTo(byte[] destination, int width, int height)
-    {
-        var context = _device.ImmediateContext;
-        var mapped = context.MapSubresource(_staging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
-        try
-        {
-            var stride = width * 4;
-            for (var y = 0; y < height; y++)
-            {
-                Marshal.Copy(mapped.DataPointer + (y * mapped.RowPitch), destination, y * stride, stride);
-            }
-        }
-        finally
-        {
-            context.UnmapSubresource(_staging, 0);
-        }
-    }
-
     public void Dispose()
     {
         _targetBitmap?.Dispose();
-        _staging?.Dispose();
         _target?.Dispose();
         _context?.Dispose();
         _d2dDevice?.Dispose();

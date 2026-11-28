@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using PipSentry.Capture;
 using PipSentry.Interop;
@@ -8,8 +9,10 @@ namespace PipSentry.Tests;
 
 public class GdiCaptureTests
 {
-    [Fact]
-    public void NativeAndDownscaledReadbacksUseOnlyTheSelectedPixels()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeAndDownscaledReadbacksUseOnlyTheSelectedPixels(bool fastScale)
     {
         var dc = Native.CreateCompatibleDC(IntPtr.Zero);
         var info = new Native.BITMAPINFO { bmiHeader = new Native.BITMAPINFOHEADER
@@ -28,7 +31,7 @@ public class GdiCaptureTests
             using var reader = new GdiFrameReader();
             foreach (var size in new[] { (20, 12), (40, 24), (10, 6), (20, 12) })
             {
-                var frame = reader.CopyRegion(dc, new PixelRect(24, 8, 40, 24), size.Item1, size.Item2);
+                var frame = reader.CopyRegion(dc, new PixelRect(24, 8, 40, 24), size.Item1, size.Item2, fastScale);
                 Assert.NotNull(frame);
                 try
                 {
@@ -45,5 +48,29 @@ public class GdiCaptureTests
             Native.DeleteObject(bitmap);
             Native.DeleteDC(dc);
         }
+    }
+
+    [Fact]
+    public void ScalingPrefersQualityAndRecoversAfterPressureOrAnFpsChange()
+    {
+        var budget = new GdiFrameReader.ScaleBudget();
+        var crop = new PixelRect(20, 30, 800, 600);
+        var output = (400, 300);
+        long period = Stopwatch.Frequency / 30, now = Stopwatch.Frequency;
+        void Measure(long cost)
+        {
+            budget.Observe(now, now + cost, 30);
+            now += period;
+        }
+        Assert.False(budget.UseFast(crop, output, 30, now));
+        Measure(period);
+        Measure(period / 2);
+        Measure(period);
+        Measure(period);
+        Assert.False(budget.UseFast(crop, output, 30, now));
+        Measure(period);
+        Assert.True(budget.UseFast(crop, output, 30, now));
+        Assert.False(budget.UseFast(crop, output, 30, now + 2 * Stopwatch.Frequency));
+        Assert.False(budget.UseFast(crop, output, 15, now));
     }
 }

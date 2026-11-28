@@ -584,7 +584,7 @@ public partial class App : Application
         controller.FrameReady += frame =>
         {
             frames++;
-            bytes += frame.Buffer.Length;
+            bytes += (long)frame.Stride * frame.Height;
         };
 
         var report = new System.Text.StringBuilder();

@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Threading;
 using System.Windows.Threading;
 using PipSentry.Capture;
 using PipSentry.Interop;
@@ -76,6 +78,67 @@ public class CaptureSessionTests
         Dispatcher.PushFrame(frame);
     }
 
+    [Fact]
+    public void AStalledDispatcherDeliversOnlyTheNewestFrameAndReturnsEveryBuffer()
+    {
+        var engine = new TestEngine();
+        using var controller = new CaptureController(Dispatcher.CurrentDispatcher, () => engine, () => new TestEngine());
+        var returned = new List<int>();
+        var displayed = new List<long>();
+        controller.Start(new WindowInfo(), null, 30);
+        controller.FrameReady += f =>
+        {
+            displayed.Add(f.Timestamp);
+            if (f.Timestamp == 3) engine.Frame(() => returned.Add(4), 4);
+        };
+        foreach (int i in new[] { 1, 2, 3 }) engine.Frame(() => returned.Add(i), i);
+        Assert.Equal(new[] { 1, 2 }, returned);
+        Assert.Empty(displayed);
+        Drain();
+        Assert.Equal(new long[] { 3, 4 }, displayed);
+        Assert.Equal(new[] { 1, 2, 3, 4 }, returned);
+        Assert.Equal(2, controller.DroppedFrames);
+    }
+
+    [Fact]
+    public void ResumingBeforeTheDispatcherRunsCannotPaintThePrePauseFrame()
+    {
+        var engine = new TestEngine();
+        using var controller = new CaptureController(Dispatcher.CurrentDispatcher, () => engine, () => new TestEngine());
+        int returned = 0;
+        controller.Start(new WindowInfo(), null, 30);
+        engine.Frame(() => returned++);
+        controller.Pause();
+        controller.Resume();
+        Drain();
+        Assert.Equal(1, returned);
+        Assert.Equal(0, controller.DeliveredFrames);
+    }
+
+    [Fact]
+    public void ShuttingDownTheDispatcherReleasesThePendingFrame()
+    {
+        int returned = 0, releasedAtShutdown = 0, delivered = 0;
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            var engine = new TestEngine();
+            using var controller = new CaptureController(dispatcher, () => engine, () => new TestEngine());
+            controller.Start(new WindowInfo(), null, 30);
+            engine.Frame(() => returned++);
+            dispatcher.InvokeShutdown();
+            releasedAtShutdown = returned;
+            engine.Frame(() => returned++);
+            delivered = controller.DeliveredFrames;
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, releasedAtShutdown);
+        Assert.Equal(2, returned);
+        Assert.Equal(0, delivered);
+    }
+
     private sealed class TestEngine : ICaptureEngine
     {
         public event Action<CapturedFrame>? FrameReady;
@@ -98,7 +161,8 @@ public class CaptureSessionTests
         public void SetOutputSize(int width, int height) => _output = (width, height);
         public void SetCaptureCursor(bool enabled) => _cursor = enabled;
         public void SetPaused(bool paused) => _paused = paused;
-        public void Frame(Action returned) => FrameReady?.Invoke(new CapturedFrame(new byte[16], 2, 2, 0, _ => returned()));
+        public void Frame(Action returned, int timestamp = 0) =>
+            FrameReady?.Invoke(new CapturedFrame(new byte[16], 2, 2, timestamp, _ => returned()));
         public void Fail() => Failed?.Invoke(new InvalidOperationException("Device lost"));
         public void Close() => SourceClosed?.Invoke();
         public void Dispose() { }

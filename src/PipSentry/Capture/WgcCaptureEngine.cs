@@ -1,10 +1,8 @@
 using System;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
 using PipSentry.Interop;
 using PipSentry.Platform;
 using SharpDX.Direct3D11;
-using SharpDX.DXGI;
 using Windows.Foundation;
 using Windows.Graphics;
 using Windows.Graphics.Capture;
@@ -52,6 +50,8 @@ public sealed class WgcCaptureEngine : ICaptureEngine
     private int _outputWidth;
     private int _outputHeight;
     private GpuScaler? _scaler;
+    private GpuFramePool? _gpuFrames;
+    internal volatile bool UseGpuFrames;
     private readonly System.Collections.Generic.Stack<CapturedFrame> _framePool = new();
     private bool _disposed;
 
@@ -114,7 +114,10 @@ public sealed class WgcCaptureEngine : ICaptureEngine
 
     public void SetFps(int fps) => _fps = Math.Clamp(fps, 1, 240);
 
-    public void SetPaused(bool paused) => _paused = paused;
+    public void SetPaused(bool paused)
+    {
+        lock (_gate) _paused = paused;
+    }
 
     /// <summary>Caps the frame handed to the UI; 0 means native size.</summary>
     public void SetOutputSize(int width, int height)
@@ -189,64 +192,40 @@ public sealed class WgcCaptureEngine : ICaptureEngine
         var region = _selection.Resolve(frameWidth, frameHeight) ?? new PixelRect(0, 0, frameWidth, frameHeight);
 
         var (outWidth, outHeight) = CaptureMath.FitOutput(region.Width, region.Height, _outputWidth, _outputHeight);
+        var input = texture;
         if (outWidth != region.Width || outHeight != region.Height)
         {
             _scaler ??= new GpuScaler(_d3d);
             if (_scaler.Draw(texture, region, outWidth, outHeight))
             {
-                var scaledStride = outWidth * 4;
-                var scaledBuffer = _buffers.Rent(scaledStride * outHeight);
-                _scaler.CopyTo(scaledBuffer, outWidth, outHeight);
-                FrameReady?.Invoke(RentFrame(scaledBuffer, outWidth, outHeight));
-                return;
+                input = _scaler.Output;
+                region = new PixelRect(0, 0, outWidth, outHeight);
             }
         }
 
-        EnsureStaging(region.Width, region.Height);
+        var emit = FrameReady;
+        if (emit is null) return;
+        if (UseGpuFrames)
+        {
+            _gpuFrames ??= new GpuFramePool(_d3d, _gate);
+            emit(_gpuFrames.Copy(input, region));
+            return;
+        }
+
+        if (_staging is null || _stagingWidth != region.Width || _stagingHeight != region.Height)
+        {
+            _staging?.Dispose();
+            _staging = null;
+            _staging = TextureReadback.Create(_d3d, region.Width, region.Height);
+            (_stagingWidth, _stagingHeight) = (region.Width, region.Height);
+        }
         var context = _d3d.ImmediateContext;
-        var sourceRegion = new ResourceRegion(region.X, region.Y, 0, region.Right, region.Bottom, 1);
-        context.CopySubresourceRegion(texture, 0, sourceRegion, _staging, 0, 0, 0, 0);
-
-        var mapped = context.MapSubresource(_staging, 0, MapMode.Read, SharpDX.Direct3D11.MapFlags.None);
-        outWidth = region.Width;
-        outHeight = region.Height;
-        byte[] buffer;
-        try
-        {
-            var stride = region.Width * 4;
-            buffer = _buffers.Rent(stride * region.Height);
-            for (var y = 0; y < region.Height; y++)
-            {
-                Marshal.Copy(mapped.DataPointer + (y * mapped.RowPitch), buffer, y * stride, stride);
-            }
-        }
-        finally
-        {
-            context.UnmapSubresource(_staging, 0);
-        }
-
-        FrameReady?.Invoke(RentFrame(buffer, outWidth, outHeight));
-    }
-
-    private void EnsureStaging(int width, int height)
-    {
-        if (_staging is not null && _stagingWidth == width && _stagingHeight == height) return;
-        _staging?.Dispose();
-        _stagingWidth = width;
-        _stagingHeight = height;
-        _staging = new Texture2D(_d3d, new Texture2DDescription
-        {
-            Width = width,
-            Height = height,
-            MipLevels = 1,
-            ArraySize = 1,
-            Format = Format.B8G8R8A8_UNorm,
-            SampleDescription = new SampleDescription(1, 0),
-            Usage = ResourceUsage.Staging,
-            BindFlags = BindFlags.None,
-            CpuAccessFlags = CpuAccessFlags.Read,
-            OptionFlags = ResourceOptionFlags.None,
-        });
+        var box = new ResourceRegion(region.X, region.Y, 0, region.Right, region.Bottom, 1);
+        context.CopySubresourceRegion(input, 0, box, _staging, 0);
+        var buffer = _buffers.Rent(checked(region.Width * region.Height * 4));
+        try { TextureReadback.Read(context, _staging, buffer, region.Width, region.Height); }
+        catch { _buffers.Return(buffer); throw; }
+        emit(RentFrame(buffer, region.Width, region.Height));
     }
 
     private CapturedFrame RentFrame(byte[] buffer, int width, int height)
@@ -289,10 +268,12 @@ public sealed class WgcCaptureEngine : ICaptureEngine
                 _staging?.Dispose();
                 _staging = null;
             }
+            _gpuFrames?.Dispose();
             _scaler?.Dispose();
             _scaler = null;
             _d3d?.Dispose();
             _d3d = null;
+            _device?.Dispose();
             _device = null;
         }
         catch

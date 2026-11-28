@@ -11,6 +11,10 @@ Each entry was checked against package metadata (the `.nuspec` inside each packa
 - Copyright: Copyright (c) 2010-2016 Alexandre Mutel
 - Used in: `src/PipSentry/Capture/GpuScaler.cs` (COM object and `Result` helpers, `SharpDX.Mathematics.Interop` types).
 
+## SharpDX.Direct3D9
+
+PipSentry uses version 4.2.0 to share a Direct3D9Ex surface with WPF in `GpuImagePresenter.cs`. The library is distributed under the SharpDX MIT license. Copyright (c) 2010-2016 Alexandre Mutel.
+
 ## SharpDX.Direct3D11
 
 - Version: 4.2.0

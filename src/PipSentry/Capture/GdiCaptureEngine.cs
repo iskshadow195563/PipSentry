@@ -12,6 +12,7 @@ public sealed class GdiCaptureEngine : ICaptureEngine
     private Thread? _thread;
     private volatile bool _running;
     private volatile bool _paused;
+    private int _pauseRevision;
     private volatile int _fps = 15;
     private RegionSelection _selection;
     private int _outputWidth, _outputHeight;
@@ -44,8 +45,21 @@ public sealed class GdiCaptureEngine : ICaptureEngine
         lock (_gate) _selection = selection.WithSourceSizeIfMissing(_width, _height);
     }
 
-    public void SetFps(int fps) => _fps = Math.Clamp(fps, 1, 60);
-    public void SetPaused(bool paused) => _paused = paused;
+    public void SetFps(int fps)
+    {
+        lock (_gate) { _fps = Math.Clamp(fps, 1, 60); Monitor.PulseAll(_gate); }
+    }
+
+    public void SetPaused(bool paused)
+    {
+        lock (_gate)
+        {
+            if (_paused == paused) return;
+            _paused = paused;
+            _pauseRevision++;
+            Monitor.PulseAll(_gate);
+        }
+    }
     public void SetCaptureCursor(bool enabled) { }
 
     public void SetOutputSize(int width, int height)
@@ -59,6 +73,7 @@ public sealed class GdiCaptureEngine : ICaptureEngine
         while (_running)
         {
             var started = Stopwatch.GetTimestamp();
+            bool paused = _paused;
             try
             {
                 if (!source.IsDisplay && !Native.IsWindow(source.Handle))
@@ -66,17 +81,18 @@ public sealed class GdiCaptureEngine : ICaptureEngine
                     SourceClosed?.Invoke();
                     break;
                 }
-                if (!_paused) CaptureOnce(source, reader);
+                if (!paused) CaptureOnce(source, reader);
             }
             catch (Exception ex)
             {
                 if (_running) Failed?.Invoke(ex);
             }
 
-            var delay = (1000.0 / _fps) - Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            // Keep detecting source closure while paused without waking at the capture frame rate.
+            var delay = paused ? 1000 : (1000.0 / _fps) - Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             lock (_gate)
             {
-                if (_running && delay > 0) Monitor.Wait(_gate, Math.Max(1, (int)delay));
+                if (_running && paused == _paused && delay > 0) Monitor.Wait(_gate, (int)Math.Ceiling(delay));
             }
         }
     }
@@ -87,9 +103,11 @@ public sealed class GdiCaptureEngine : ICaptureEngine
         if (bounds.Width <= 0 || bounds.Height <= 0) return;
         bool resized;
         RegionSelection selection;
-        int maxWidth, maxHeight;
+        int maxWidth, maxHeight, revision;
         lock (_gate)
         {
+            if (_paused) return;
+            revision = _pauseRevision;
             resized = bounds.Width != _width || bounds.Height != _height;
             _width = bounds.Width;
             _height = bounds.Height;
@@ -99,11 +117,14 @@ public sealed class GdiCaptureEngine : ICaptureEngine
             maxHeight = _outputHeight;
         }
         if (resized) SourceSizeChanged?.Invoke(bounds.Width, bounds.Height);
-        var frame = reader.Read(source, bounds, window, selection, maxWidth, maxHeight);
+        var frame = reader.Read(source, bounds, window, selection, maxWidth, maxHeight, _fps);
         if (frame is null) return;
-        var handler = FrameReady;
-        if (_running && !_paused && handler is not null) handler(frame);
-        else frame.Release();
+        lock (_gate)
+        {
+            var handler = FrameReady;
+            if (_running && revision == _pauseRevision && handler is not null) handler(frame);
+            else frame.Release();
+        }
     }
 
     public void Dispose()

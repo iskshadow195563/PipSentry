@@ -4,6 +4,12 @@ All notable changes to PipSentry are documented in this file.
 
 The format is based on Keep a Changelog, and the project uses Semantic Versioning. Releases are listed newest first.
 
+## 1.7.2 - 2026-11-29
+
+- The floating window presents Windows Graphics Capture frames through a shared GPU surface. The toolbar and scaling modes stay in WPF. Screenshots read the displayed frame on demand, including while paused. Unsupported graphics configurations fall back to a bitmap.
+- The dispatcher keeps only the latest pending frame and releases superseded frames immediately. Pausing or changing sources also clears pending work.
+- GDI starts with high-quality downscaling and temporarily uses a faster filter when capture repeatedly consumes the frame budget. It periodically retries full quality and wakes less often while paused.
+
 ## 1.7.1 - 2026-11-28
 
 Fixed

@@ -12,6 +12,7 @@ internal sealed class GdiFrameReader : IDisposable
     private readonly Surface _window = new();
     private readonly Surface _output = new();
     private readonly BufferPool _buffers = new();
+    private readonly ScaleBudget _scaleBudget = new();
 
     public static Native.RECT GetBounds(WindowInfo source, out Native.RECT window)
     {
@@ -21,10 +22,14 @@ internal sealed class GdiFrameReader : IDisposable
     }
 
     public CapturedFrame? Read(WindowInfo source, Native.RECT bounds, Native.RECT window, RegionSelection selection,
-        int maxWidth, int maxHeight)
+        int maxWidth, int maxHeight, int targetFps = 0)
     {
         if (bounds.Width <= 0 || bounds.Height <= 0) return null;
         var crop = selection.Resolve(bounds.Width, bounds.Height) ?? new PixelRect(0, 0, bounds.Width, bounds.Height);
+        long started = Stopwatch.GetTimestamp();
+        var output = CaptureMath.FitOutput(crop.Width, crop.Height, maxWidth, maxHeight);
+        bool scaling = output != (crop.Width, crop.Height) && targetFps > 0;
+        bool fast = scaling && _scaleBudget.UseFast(crop, output, targetFps, started);
         var hwnd = source.IsDisplay ? IntPtr.Zero : source.Handle;
         var dc = source.IsDisplay ? Native.GetDC(hwnd) : Native.GetWindowDC(hwnd);
         if (dc == IntPtr.Zero) return null;
@@ -41,7 +46,10 @@ internal sealed class GdiFrameReader : IDisposable
                 y -= window.Top;
             }
 
-            return CopyRegion(sourceDc, crop with { X = x, Y = y }, maxWidth, maxHeight);
+            var frame = CopyRegion(sourceDc, crop with { X = x, Y = y }, maxWidth, maxHeight, fast);
+            if (frame is not null && scaling && !fast)
+                _scaleBudget.Observe(started, Stopwatch.GetTimestamp(), targetFps);
+            return frame;
         }
         finally
         {
@@ -49,11 +57,13 @@ internal sealed class GdiFrameReader : IDisposable
         }
     }
 
-    internal CapturedFrame? CopyRegion(IntPtr sourceDc, PixelRect crop, int maxWidth, int maxHeight)
+    internal CapturedFrame? CopyRegion(IntPtr sourceDc, PixelRect crop, int maxWidth, int maxHeight, bool fastScale = false)
     {
         var (width, height) = CaptureMath.FitOutput(crop.Width, crop.Height, maxWidth, maxHeight);
         _output.Ensure(sourceDc, width, height, readable: true);
-        bool copied = width == crop.Width && height == crop.Height
+        bool nativeSize = width == crop.Width && height == crop.Height;
+        if (!nativeSize) _output.SetScaleMode(fastScale);
+        bool copied = nativeSize
             ? Native.BitBlt(_output.Dc, 0, 0, width, height, sourceDc, crop.X, crop.Y, Native.SRCCOPY)
             : Native.StretchBlt(_output.Dc, 0, 0, width, height, sourceDc, crop.X, crop.Y, crop.Width, crop.Height, Native.SRCCOPY);
         if (!copied || !Native.GdiFlush()) return null;
@@ -72,10 +82,42 @@ internal sealed class GdiFrameReader : IDisposable
         _window.Dispose();
     }
 
+    // Prefer halftone for text. After three expensive frames, give the cheaper filter
+    // two seconds before trying full quality again. Snapshots always use full quality.
+    internal sealed class ScaleBudget
+    {
+        private (int, int, int, int, int) _geometry;
+        private long _fastUntil;
+        private int _slowFrames;
+
+        internal bool UseFast(PixelRect crop, (int Width, int Height) output, int fps, long now)
+        {
+            var geometry = (crop.Width, crop.Height, output.Width, output.Height, fps);
+            if (_geometry != geometry)
+            {
+                _geometry = geometry;
+                _fastUntil = 0;
+                _slowFrames = 0;
+            }
+            return now < _fastUntil;
+        }
+
+        internal void Observe(long started, long ended, int fps)
+        {
+            if (ended - started < Stopwatch.Frequency * 0.85 / fps) _slowFrames = 0;
+            else if (++_slowFrames >= 3)
+            {
+                _fastUntil = ended + 2 * Stopwatch.Frequency;
+                _slowFrames = 0;
+            }
+        }
+    }
+
     private sealed class Surface : IDisposable
     {
         private IntPtr _bitmap, _previous;
         private int _width, _height;
+        private int _scaleMode;
         public IntPtr Dc { get; private set; }
         public IntPtr Bits { get; private set; }
 
@@ -94,9 +136,6 @@ internal sealed class GdiFrameReader : IDisposable
                 }};
                 _bitmap = Native.CreateDIBSection(compatible, ref info, Native.DIB_RGB_COLORS, out var bits, IntPtr.Zero, 0);
                 Bits = bits;
-                const int halftone = 4;
-                Native.SetStretchBltMode(Dc, halftone);
-                Native.SetBrushOrgEx(Dc, 0, 0, IntPtr.Zero);
             }
             else
             {
@@ -112,12 +151,23 @@ internal sealed class GdiFrameReader : IDisposable
             _height = height;
         }
 
+        public void SetScaleMode(bool fast)
+        {
+            const int colorOnColor = 3, halftone = 4;
+            int mode = fast ? colorOnColor : halftone;
+            if (_scaleMode == mode) return;
+            if (Native.SetStretchBltMode(Dc, mode) == 0) return;
+            _scaleMode = mode;
+            if (!fast) Native.SetBrushOrgEx(Dc, 0, 0, IntPtr.Zero);
+        }
+
         public void Dispose()
         {
             if (_previous != IntPtr.Zero && _previous != new IntPtr(-1)) Native.SelectObject(Dc, _previous);
             if (_bitmap != IntPtr.Zero) Native.DeleteObject(_bitmap);
             if (Dc != IntPtr.Zero) Native.DeleteDC(Dc);
             _previous = _bitmap = Dc = Bits = IntPtr.Zero;
+            _scaleMode = 0;
         }
     }
 }
